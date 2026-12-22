@@ -1,4 +1,4 @@
-"""Student Performance Prediction System (run with: streamlit run app.py)"""
+"""Currency Exchange Rate Prediction (run: streamlit run app.py)"""
 from pathlib import Path
 
 import numpy as np
@@ -7,131 +7,99 @@ import streamlit as st
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, r2_score
-from sklearn.model_selection import train_test_split
 
-SEED = 42  # fixed seed = same result every run
-CSV = Path(__file__).parent / "student_data.csv"
-FEATURES = ["study_hours", "attendance", "previous_score",
-            "assignments_done", "sleep_hours"]
+CSV = Path(__file__).parent / "exchange_rate_data.csv"
+FEATURES = ["lag_1", "lag_2", "lag_3", "avg_5", "avg_10"]
 
 
 def create_data(n=1000):
-    """Make synthetic (fake but realistic) student records."""
-    rng = np.random.default_rng(SEED)
-    df = pd.DataFrame({
-        "study_hours": rng.uniform(0, 8, n).round(1),
-        "attendance": rng.uniform(40, 100, n).round(1),
-        "previous_score": rng.uniform(25, 95, n).round(1),
-        "assignments_done": rng.integers(0, 11, n),  # 0 to 10
-        "sleep_hours": rng.uniform(4, 10, n).round(1),
-    })
-    # Final score = weighted inputs + random noise
-    score = (3.5 * df["study_hours"]
-             + 0.20 * df["attendance"]
-             + 0.40 * df["previous_score"]
-             + 1.2 * df["assignments_done"]
-             - 1.0 * (df["sleep_hours"] - 7.5).abs()  # about 7.5 h is best
-             - 5
-             + rng.normal(0, 5, n))
-    df["final_score"] = score.clip(0, 100).round(1)
-    df.to_csv(CSV, index=False)
+    """Synthetic daily USD to INR rates (NOT real market data)."""
+    rng = np.random.default_rng(42)
+    rate = 80 + np.cumsum(rng.normal(0.01, 0.2, n))  # small daily changes
+    dates = pd.bdate_range("2022-01-03", periods=n)  # weekdays only
+    pd.DataFrame({"date": dates.date, "rate": rate.round(4)}).to_csv(CSV, index=False)
 
 
-@st.cache_resource  # train only once, not on every click
-def train_models():
+def make_features(rates):
+    """Use past days only to describe each day."""
+    df = pd.DataFrame({"rate": rates})
+    for i in (1, 2, 3):
+        df[f"lag_{i}"] = df["rate"].shift(i)
+    for w in (5, 10):
+        df[f"avg_{w}"] = df["rate"].shift(1).rolling(w).mean()
+    return df.dropna()
+
+
+@st.cache_resource
+def train(rates):
+    df = make_features(list(rates))
+    cut = int(len(df) * 0.8)  # first 80% train, last 20% test (no shuffle)
+    tr, te = df.iloc[:cut], df.iloc[cut:]
+    models = {"Linear Regression": LinearRegression(),
+              "Random Forest": RandomForestRegressor(n_estimators=100, random_state=42)}
+    rows = []
+    for name, m in models.items():
+        m.fit(tr[FEATURES], tr["rate"])
+        p = m.predict(te[FEATURES])
+        rows.append([name, r2_score(te["rate"], p), mean_absolute_error(te["rate"], p)])
+    # Baseline: "tomorrow = today". A useful model should beat this.
+    rows.append(["Baseline (last rate)", r2_score(te["rate"], te["lag_1"]),
+                 mean_absolute_error(te["rate"], te["lag_1"])])
+    res = pd.DataFrame(rows, columns=["Model", "R2 score", "MAE (INR)"])
+    best = res.iloc[:2].sort_values("R2 score").iloc[-1]["Model"]
+    return models[best], best, res
+
+
+def forecast(model, rates, days):
+    """Predict one day, add it to the history, repeat."""
+    hist = list(rates)
+    for _ in range(days):
+        row = make_features(hist[-10:] + [0]).tail(1)  # 0 is a placeholder
+        hist.append(float(model.predict(row[FEATURES])[0]))
+    return hist[len(rates):]
+
+
+st.set_page_config(page_title="Exchange Rate Prediction", page_icon="💱")
+st.markdown("""<style>
+.stApp h1 {background: linear-gradient(90deg,#0f766e,#2563eb); color: white;
+  padding: 20px; border-radius: 14px; text-align: center; font-size: 1.8rem;}
+.stButton button {width: 100%; background: #0f766e; color: white; border-radius: 10px;}
+</style>""", unsafe_allow_html=True)
+st.title("Currency Exchange Rate Prediction")
+st.write("USD to INR forecast. Choose the number of days and click **Predict**.")
+
+st.sidebar.header("Data")
+file = st.sidebar.file_uploader("Your own CSV (columns: date, rate)", type="csv")
+if file is None:
     if not CSV.exists():
         create_data()
-    df = pd.read_csv(CSV)
-    # 80% for training, 20% for testing
-    X_train, X_test, y_train, y_test = train_test_split(
-        df[FEATURES], df["final_score"], test_size=0.2, random_state=SEED)
+    st.sidebar.info("Using synthetic data, not real market rates.")
+data = pd.read_csv(file if file is not None else CSV)
+if not {"date", "rate"} <= set(data.columns):
+    st.error("The CSV needs two columns: date and rate.")
+    st.stop()
+data["date"] = pd.to_datetime(data["date"])
+data = data.dropna(subset=["date", "rate"]).sort_values("date")
+if len(data) < 60:
+    st.error("Please use at least 60 rows.")
+    st.stop()
 
-    models = {
-        "Linear Regression": LinearRegression(),
-        "Random Forest": RandomForestRegressor(n_estimators=100, random_state=SEED),
-    }
-    rows = []
-    for name, model in models.items():
-        model.fit(X_train, y_train)
-        pred = model.predict(X_test)
-        rows.append({"Model": name,
-                     "R2 score": r2_score(y_test, pred),
-                     "MAE": mean_absolute_error(y_test, pred)})
-    results = pd.DataFrame(rows)
-    best = results.loc[results["R2 score"].idxmax(), "Model"]  # highest R2
-    return models[best], best, results
+model, best, results = train(tuple(data["rate"]))
+st.subheader("Exchange rate history")
+st.line_chart(data.set_index("date")["rate"])
 
+days = st.slider("Days to predict", 1, 14, 7)
+if st.button("Predict"):
+    preds = forecast(model, data["rate"], days)
+    last = data["rate"].iloc[-1]
+    st.metric(f"Predicted rate after {days} day(s)", f"{preds[-1]:.2f}",
+              f"{preds[-1] - last:+.2f} from {last:.2f}")
+    dates = pd.bdate_range(data["date"].iloc[-1], periods=days + 1)[1:]
+    out = pd.DataFrame({"date": dates.date, "predicted rate": np.round(preds, 4)})
+    st.line_chart(out.set_index("date"))
+    st.table(out)
+    st.warning("For learning only. Do not use this for money decisions.")
 
-def get_grade(score):
-    if score >= 75:
-        return "Excellent"
-    if score >= 60:
-        return "Good"
-    if score >= 40:
-        return "Pass"
-    return "At risk"
-
-
-# Custom design (CSS)
-st.markdown("""
-<style>
-.stApp h1 {background: linear-gradient(90deg,#4f46e5,#7c3aed); color: white;
-    padding: 20px; border-radius: 14px; text-align: center; font-size: 1.8rem;}
-.stButton button {width: 100%; background: #4f46e5; color: white; border: none;
-    border-radius: 10px; padding: 12px; font-weight: 600;}
-.stButton button:hover {background: #7c3aed; color: white;}
-[data-testid="stSlider"] {border: 1px solid #8884; border-radius: 12px; padding: 10px 18px;}
-[data-testid="stAlert"] {border-radius: 12px;}
-</style>
-""", unsafe_allow_html=True)
-
-st.title("Student Performance Prediction System")
-st.write("Move the sliders and click **Predict score**. "
-         "Note: the model is trained on synthetic data.")
-
-model, best_name, results = train_models()
-
-st.sidebar.header("How to use")
-st.sidebar.write("1. Set your study details.\n2. Click **Predict score**.\n3. Check your grade and tips.")
-
-# Two columns: study inputs on the left, past record on the right
-left, right = st.columns(2)
-with left:
-    study = st.slider("Study hours per day", 0.0, 8.0, 4.0, 0.5)
-    sleep = st.slider("Sleep hours", 4.0, 10.0, 7.0, 0.5)
-    assignments = st.slider("Assignments done", 0, 10, 6, help="Out of 10")
-with right:
-    attendance = st.slider("Attendance (%)", 40, 100, 75)
-    previous = st.slider("Previous score", 25, 95, 60, help="Your last exam score")
-
-
-def predict(values):
-    row = pd.DataFrame([values], columns=FEATURES)
-    return float(np.clip(model.predict(row)[0], 0, 100))
-
-
-if st.button("Predict score"):
-    values = [study, attendance, previous, assignments, sleep]
-    score = round(predict(values), 1)  # grade matches the number shown
-    grade = get_grade(score)
-    st.metric("Predicted score", f"{score} / 100")
-    st.progress(score / 100)
-    # green = great, blue = good, yellow = pass, red = at risk
-    box = {"Excellent": st.success, "Good": st.info,
-           "Pass": st.warning, "At risk": st.error}[grade]
-    box(f"Grade: {grade}")
-
-    st.subheader("How to improve (model estimate)")
-    # (tip text, input position, increase, maximum value)
-    for text, i, step, top in [("Study 1 more hour a day", 0, 1, 8),
-                               ("Raise attendance by 10%", 1, 10, 100),
-                               ("Complete 2 more assignments", 3, 2, 10)]:
-        new = values.copy()
-        new[i] = min(new[i] + step, top)
-        gain = predict(new) - predict(values)
-        if gain >= 0.1:
-            st.write(f"- {text}: about +{gain:.1f} marks")
-
-st.subheader("Model comparison (test data)")
-st.table(results.round(3))
-st.caption(f"Model used for prediction: {best_name}")
+st.subheader("Model comparison (last 20% of days)")
+st.table(results.round(4))
+st.caption(f"Model used for prediction: {best}")
