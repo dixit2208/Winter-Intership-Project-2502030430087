@@ -1,0 +1,137 @@
+"""Student Performance Prediction System (run with: streamlit run app.py)"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.model_selection import train_test_split
+
+SEED = 42  # fixed seed = same result every run
+CSV = Path(__file__).parent / "student_data.csv"
+FEATURES = ["study_hours", "attendance", "previous_score",
+            "assignments_done", "sleep_hours"]
+
+
+def create_data(n=1000):
+    """Make synthetic (fake but realistic) student records."""
+    rng = np.random.default_rng(SEED)
+    df = pd.DataFrame({
+        "study_hours": rng.uniform(0, 8, n).round(1),
+        "attendance": rng.uniform(40, 100, n).round(1),
+        "previous_score": rng.uniform(25, 95, n).round(1),
+        "assignments_done": rng.integers(0, 11, n),  # 0 to 10
+        "sleep_hours": rng.uniform(4, 10, n).round(1),
+    })
+    # Final score = weighted inputs + random noise
+    score = (3.5 * df["study_hours"]
+             + 0.20 * df["attendance"]
+             + 0.40 * df["previous_score"]
+             + 1.2 * df["assignments_done"]
+             - 1.0 * (df["sleep_hours"] - 7.5).abs()  # about 7.5 h is best
+             - 5
+             + rng.normal(0, 5, n))
+    df["final_score"] = score.clip(0, 100).round(1)
+    df.to_csv(CSV, index=False)
+
+
+@st.cache_resource  # train only once, not on every click
+def train_models():
+    if not CSV.exists():
+        create_data()
+    df = pd.read_csv(CSV)
+    # 80% for training, 20% for testing
+    X_train, X_test, y_train, y_test = train_test_split(
+        df[FEATURES], df["final_score"], test_size=0.2, random_state=SEED)
+
+    models = {
+        "Linear Regression": LinearRegression(),
+        "Random Forest": RandomForestRegressor(n_estimators=100, random_state=SEED),
+    }
+    rows = []
+    for name, model in models.items():
+        model.fit(X_train, y_train)
+        pred = model.predict(X_test)
+        rows.append({"Model": name,
+                     "R2 score": r2_score(y_test, pred),
+                     "MAE": mean_absolute_error(y_test, pred)})
+    results = pd.DataFrame(rows)
+    best = results.loc[results["R2 score"].idxmax(), "Model"]  # highest R2
+    return models[best], best, results
+
+
+def get_grade(score):
+    if score >= 75:
+        return "Excellent"
+    if score >= 60:
+        return "Good"
+    if score >= 40:
+        return "Pass"
+    return "At risk"
+
+
+# Custom design (CSS)
+st.markdown("""
+<style>
+.stApp h1 {background: linear-gradient(90deg,#4f46e5,#7c3aed); color: white;
+    padding: 20px; border-radius: 14px; text-align: center; font-size: 1.8rem;}
+.stButton button {width: 100%; background: #4f46e5; color: white; border: none;
+    border-radius: 10px; padding: 12px; font-weight: 600;}
+.stButton button:hover {background: #7c3aed; color: white;}
+[data-testid="stSlider"] {border: 1px solid #8884; border-radius: 12px; padding: 10px 18px;}
+[data-testid="stAlert"] {border-radius: 12px;}
+</style>
+""", unsafe_allow_html=True)
+
+st.title("Student Performance Prediction System")
+st.write("Move the sliders and click **Predict score**. "
+         "Note: the model is trained on synthetic data.")
+
+model, best_name, results = train_models()
+
+st.sidebar.header("How to use")
+st.sidebar.write("1. Set your study details.\n2. Click **Predict score**.\n3. Check your grade and tips.")
+
+# Two columns: study inputs on the left, past record on the right
+left, right = st.columns(2)
+with left:
+    study = st.slider("Study hours per day", 0.0, 8.0, 4.0, 0.5)
+    sleep = st.slider("Sleep hours", 4.0, 10.0, 7.0, 0.5)
+    assignments = st.slider("Assignments done", 0, 10, 6, help="Out of 10")
+with right:
+    attendance = st.slider("Attendance (%)", 40, 100, 75)
+    previous = st.slider("Previous score", 25, 95, 60, help="Your last exam score")
+
+
+def predict(values):
+    row = pd.DataFrame([values], columns=FEATURES)
+    return float(np.clip(model.predict(row)[0], 0, 100))
+
+
+if st.button("Predict score"):
+    values = [study, attendance, previous, assignments, sleep]
+    score = round(predict(values), 1)  # grade matches the number shown
+    grade = get_grade(score)
+    st.metric("Predicted score", f"{score} / 100")
+    st.progress(score / 100)
+    # green = great, blue = good, yellow = pass, red = at risk
+    box = {"Excellent": st.success, "Good": st.info,
+           "Pass": st.warning, "At risk": st.error}[grade]
+    box(f"Grade: {grade}")
+
+    st.subheader("How to improve (model estimate)")
+    # (tip text, input position, increase, maximum value)
+    for text, i, step, top in [("Study 1 more hour a day", 0, 1, 8),
+                               ("Raise attendance by 10%", 1, 10, 100),
+                               ("Complete 2 more assignments", 3, 2, 10)]:
+        new = values.copy()
+        new[i] = min(new[i] + step, top)
+        gain = predict(new) - predict(values)
+        if gain >= 0.1:
+            st.write(f"- {text}: about +{gain:.1f} marks")
+
+st.subheader("Model comparison (test data)")
+st.table(results.round(3))
+st.caption(f"Model used for prediction: {best_name}")
